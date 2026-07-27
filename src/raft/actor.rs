@@ -9,7 +9,7 @@ use crate::domain::{Command, LogEntry, Role, Snapshot};
 use crate::error::NodeError;
 use crate::rpc::{
     AppendEntriesReply, ApplyMembershipResponse, InstallSnapshotReply, RaftServiceClient,
-    RequestVoteReply,
+    RaftStatus, RequestVoteReply,
 };
 use crate::utils::client::execute_with_redirect;
 
@@ -35,6 +35,9 @@ pub enum ActorMsg {
     },
     RequestLog {
         reply_to: oneshot::Sender<Vec<LogEntry>>,
+    },
+    RequestStatus {
+        reply_to: oneshot::Sender<RaftStatus>,
     },
     // Membership Change Message
     ApplyMembership {
@@ -200,6 +203,23 @@ impl RaftActor {
             }
             ActorMsg::RequestLog { reply_to } => {
                 let _ = reply_to.send(self.state.log.clone());
+            }
+            ActorMsg::RequestStatus { reply_to } => {
+                let role = match self.state.role {
+                    Role::Follower => "follower",
+                    Role::Candidate => "candidate",
+                    Role::Leader => "leader",
+                }
+                .to_string();
+
+                let _ = reply_to.send(RaftStatus {
+                    node_id: self.state.my_id,
+                    role,
+                    current_term: self.state.current_term,
+                    current_leader: self.state.current_leader,
+                    cluster_size: self.state.peers.len() + 1,
+                    connected_peers: self.peers.len(),
+                });
             }
             ActorMsg::ApplyMembership {
                 node_id,
@@ -604,27 +624,79 @@ impl RaftActor {
         let last_log_term = self.state.last_log_term();
         info!("Election started for Term {}", term);
 
+        // Election should try every configured peer, including peers that were not
+        // reachable during the initial boot-time connection attempt.
+        let known_peers = self.state.peers.clone();
+
         let (tx, mut rx): (
             mpsc::Sender<(u64, RequestVoteReply)>,
             mpsc::Receiver<(u64, RequestVoteReply)>,
-        ) = mpsc::channel(self.peers.len().max(1));
+        ) = mpsc::channel(known_peers.len().max(1));
 
-        for (peer_id, client) in &self.peers {
-            let client = client.clone();
+        for (peer_id, peer_addr) in known_peers {
+            let existing_client = self.peers.get(&peer_id).cloned();
             let tx_inner = tx.clone();
-            let peer_id = *peer_id;
+            let sender = self.msg_sender.clone();
 
             tokio::spawn(async move {
+                let client = match existing_client {
+                    Some(client) => client,
+                    None => {
+                        info!(
+                            "[Election] No client for peer {}, reconnecting to {}...",
+                            peer_id, peer_addr
+                        );
+
+                        let connect_result = tokio::time::timeout(
+                            Duration::from_millis(1000),
+                            tarpc::serde_transport::tcp::connect(peer_addr.as_str(), Json::default),
+                        )
+                        .await;
+                        match connect_result {
+                            Ok(Ok(transport)) => {
+                                let client =
+                                    RaftServiceClient::new(client::Config::default(), transport)
+                                        .spawn();
+                                let _ = sender
+                                    .send(ActorMsg::UpdatePeerClient {
+                                        node_id: peer_id,
+                                        client: client.clone(),
+                                    })
+                                    .await;
+                                client
+                            }
+                            Ok(Err(e)) => {
+                                warn!(
+                                    "[Election] Failed to connect to peer {} at {}: {}",
+                                    peer_id, peer_addr, e
+                                );
+                                return;
+                            }
+                            Err(_) => {
+                                warn!(
+                                    "[Election] Timeout connecting to peer {} at {}",
+                                    peer_id, peer_addr
+                                );
+                                return;
+                            }
+                        }
+                    }
+                };
+
                 let mut context = tarpc::context::current();
                 context.deadline = std::time::Instant::now() + Duration::from_millis(1000);
-                let reply = client
-                    .request_vote(context, term, my_id, last_log_index, last_log_term)
-                    .await;
 
-                if let Ok(response) = reply {
-                    let _ = tx_inner.send((peer_id, response)).await;
-                } else {
-                    warn!("Peer {} failed to vote", peer_id);
+                match client
+                    .request_vote(context, term, my_id, last_log_index, last_log_term)
+                    .await
+                {
+                    Ok(response) => {
+                        let _ = tx_inner.send((peer_id, response)).await;
+                    }
+                    Err(e) => {
+                        warn!("[Election] Peer {} failed to vote: {}", peer_id, e);
+                        let _ = sender.send(ActorMsg::PeerDisconnected { peer_id }).await;
+                    }
                 }
             });
         }

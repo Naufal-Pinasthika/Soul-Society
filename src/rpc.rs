@@ -9,6 +9,10 @@ pub trait RaftService {
     // Client mengirim command ke sini. Redirect jika bukan Leader.
     async fn execute(cmd: Command) -> Result<String, NodeError>;
 
+    // Health/status probe. Used by Kubernetes probes to verify that the Raft
+    // actor can respond, not just that the TCP listener is open.
+    async fn status() -> RaftStatus;
+
     // Debugging: Ambil log (Spec No. 6b)
     async fn request_log() -> Vec<LogEntry>;
 
@@ -54,6 +58,16 @@ pub trait RaftService {
 pub struct RequestVoteReply {
     pub term: u64,
     pub vote_granted: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+pub struct RaftStatus {
+    pub node_id: u64,
+    pub role: String,
+    pub current_term: u64,
+    pub current_leader: Option<u64>,
+    pub cluster_size: usize,
+    pub connected_peers: usize,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]

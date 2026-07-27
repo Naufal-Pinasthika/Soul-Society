@@ -1,0 +1,102 @@
+apiVersion: apps/v1
+kind: StatefulSet
+
+metadata:
+  name: raft
+  namespace: raft
+
+spec:
+  serviceName: raft-svc
+
+  replicas: 3
+
+  podManagementPolicy: Parallel
+
+  selector:
+    matchLabels:
+      app: raft
+
+  template:
+    metadata:
+      labels:
+        app: raft
+
+    spec:
+      terminationGracePeriodSeconds: 10
+
+      containers:
+        - name: raft
+
+          image: hogyoku
+          imagePullPolicy: Never
+
+          workingDir: /data
+
+          ports:
+            - name: raft-rpc
+              containerPort: 8000
+              protocol: TCP
+
+          env:
+            - name: RAFT_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: hogyoku-config
+                  key: RAFT_PORT
+
+            - name: PEERS
+              valueFrom:
+                configMapKeyRef:
+                  name: hogyoku-config
+                  key: PEERS
+
+            - name: RUST_LOG
+              value: info
+
+          volumeMounts:
+            - name: raft-data
+              mountPath: /data
+
+          startupProbe:
+            tcpSocket:
+              port: raft-rpc
+
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 30
+
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -ec
+                - /app/target/debug/raft_healthcheck --mode ready --addr "127.0.0.1:${RAFT_PORT}"
+
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            timeoutSeconds: 5
+            failureThreshold: 2
+
+          livenessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -ec
+                - /app/target/debug/raft_healthcheck --mode live --addr "127.0.0.1:${RAFT_PORT}"
+
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+  volumeClaimTemplates:
+    - metadata:
+        name: raft-data
+
+      spec:
+        accessModes:
+          - ReadWriteOnce
+
+        resources:
+          requests:
+            storage: 1Gi

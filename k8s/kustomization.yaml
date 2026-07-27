@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - 00-namespace.yaml
+  - 01-configmap.yaml
+  - 02-raft-services.yaml
+  - 03-statefulset.yaml
+  - 04-api-gateway.yaml
+
+images:
+  - name: hogyoku
+    newName: hogyoku
+    newTag: dev-v1

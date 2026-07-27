@@ -19,6 +19,10 @@ path = "src/bin/client.rs"
 name = "api_gateway"
 path = "src/bin/api_gateway.rs"
 
+[[bin]]
+name = "raft_healthcheck"
+path = "src/bin/raft_healthcheck.rs"
+
 [dependencies]
 axum = "0.7.5"
 anyhow = "1.0.100"

@@ -5,7 +5,7 @@ use futures::StreamExt;
 use raft_core::domain::{Command, LogEntry};
 use raft_core::error::NodeError;
 use raft_core::rpc::{
-    AppendEntriesReply, ApplyMembershipResponse, InstallSnapshotReply, RaftService,
+    AppendEntriesReply, ApplyMembershipResponse, InstallSnapshotReply, RaftService, RaftStatus,
     RequestVoteReply,
 };
 // use tarpc::client::new;
@@ -19,7 +19,7 @@ use tracing_subscriber::EnvFilter;
 
 use raft_core::rpc::RaftServiceClient;
 // use tarpc::{client, transport};
-use tarpc::{client};
+use tarpc::client;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -52,6 +52,23 @@ impl RaftService for RaftNodeHandle {
 
         rx.await
             .map_err(|_| NodeError::Internal("Actor did not reply".into()))?
+    }
+
+    async fn status(self, _: context::Context) -> RaftStatus {
+        let (reply_to, rx) = oneshot::channel();
+
+        let msg = ActorMsg::RequestStatus { reply_to };
+
+        let _ = self.tx.send(msg).await;
+
+        rx.await.unwrap_or(RaftStatus {
+            node_id: 0,
+            role: "unavailable".to_string(),
+            current_term: 0,
+            current_leader: None,
+            cluster_size: 0,
+            connected_peers: 0,
+        })
     }
 
     async fn request_vote(
