@@ -7,7 +7,7 @@ WORKDIR /app
 COPY . .
 
 # Build it I guess?
-RUN cargo build --bin server
+RUN cargo build --bins
 RUN chmod +x docker-entrypoint.sh
 
 # add RUST_LOG for logging

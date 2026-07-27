@@ -1,20 +1,23 @@
-use rand::{Rng, rng};
+use rand::{rng, Rng};
 use tarpc::context;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::spawn_blocking;
-use tokio::time::{Interval, MissedTickBehavior, interval};
-use tracing::{debug, info, warn, error};
+use tokio::time::{interval, Interval, MissedTickBehavior};
+use tracing::{debug, error, info, warn};
 
-use crate::utils::client::execute_with_redirect;
 use crate::domain::{Command, LogEntry, Role, Snapshot};
 use crate::error::NodeError;
-use crate::rpc::{AppendEntriesReply, ApplyMembershipResponse, RequestVoteReply, RaftServiceClient, InstallSnapshotReply};
+use crate::rpc::{
+    AppendEntriesReply, ApplyMembershipResponse, InstallSnapshotReply, RaftServiceClient,
+    RequestVoteReply,
+};
+use crate::utils::client::execute_with_redirect;
 
 use super::state::RaftState;
 use std::cmp::min;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
-use std::collections::{HashMap, BTreeMap};
-use std::net::SocketAddr;
+// use std::net::SocketAddr;
 use crate::raft::machine::StateMachine;
 use tarpc::{client, tokio_serde::formats::Json};
 
@@ -26,12 +29,12 @@ const RAFT_LOG_SIZE_LIMIT: u64 = 10;
 
 // Pesan yang bisa dikirim ke Actor
 pub enum ActorMsg {
-    ClientRequest { 
-        cmd: Command, 
-        reply_to: oneshot::Sender<Result<String, NodeError>> 
+    ClientRequest {
+        cmd: Command,
+        reply_to: oneshot::Sender<Result<String, NodeError>>,
     },
     RequestLog {
-        reply_to: oneshot::Sender<Vec<LogEntry>>
+        reply_to: oneshot::Sender<Vec<LogEntry>>,
     },
     // Membership Change Message
     ApplyMembership {
@@ -43,7 +46,7 @@ pub enum ActorMsg {
         node_id: u64,
         reply_to: oneshot::Sender<Result<(), NodeError>>,
     },
-    UpdatePeerClient { 
+    UpdatePeerClient {
         node_id: u64,
         client: RaftServiceClient,
     },
@@ -51,12 +54,12 @@ pub enum ActorMsg {
         peer_id: u64,
     },
     // Pesan Internal Raft (RPC masuk di-convert jadi pesan ini)
-    RequestVote { 
+    RequestVote {
         term: u64,
         candidate_id: u64,
         last_log_index: u64,
         last_log_term: u64,
-        reply_to: oneshot::Sender<RequestVoteReply>
+        reply_to: oneshot::Sender<RequestVoteReply>,
     },
     AppendEntries {
         term: u64,
@@ -65,26 +68,26 @@ pub enum ActorMsg {
         prev_log_term: u64,
         entries: Vec<LogEntry>,
         leader_commit: u64,
-        reply_to: oneshot::Sender<AppendEntriesReply>
+        reply_to: oneshot::Sender<AppendEntriesReply>,
     },
     AppendEntriesResult {
         peer_id: u64,
         term: u64,
         success: bool,
-        last_log_index: u64, 
+        last_log_index: u64,
     },
     InstallSnapshot {
         term: u64,
         leader_id: u64,
-        last_included_index : u64,
+        last_included_index: u64,
         last_included_term: u64,
         data: Vec<u8>,
         done: bool,
-        reply_to: oneshot::Sender<InstallSnapshotReply>
+        reply_to: oneshot::Sender<InstallSnapshotReply>,
     },
     InstallSnapshotReply {
         term: u64,
-        success: bool
+        success: bool,
     },
     TriggerSnapshot,
 }
@@ -101,7 +104,7 @@ pub struct RaftActor {
 
 impl RaftActor {
     pub fn new(
-        state: RaftState, 
+        state: RaftState,
         inbox: mpsc::Receiver<ActorMsg>,
         msg_sender: mpsc::Sender<ActorMsg>,
         peers: HashMap<u64, RaftServiceClient>,
@@ -111,16 +114,29 @@ impl RaftActor {
 
         if let Ok(content) = std::fs::read_to_string(&snapshot_path) {
             if let Ok(snapshot) = serde_json::from_str::<Snapshot>(&content) {
-                info!("Loaded snapshot from {} (last_included_index={})", snapshot_path, snapshot.last_included_index);
+                info!(
+                    "Loaded snapshot from {} (last_included_index={})",
+                    snapshot_path, snapshot.last_included_index
+                );
                 state_machine.data = snapshot.data;
             } else {
                 warn!("Failed to deserialize snapshot from {}", snapshot_path);
             }
         } else {
-            info!("No snapshot found at {}, starting with empty state machine.", snapshot_path);
+            info!(
+                "No snapshot found at {}, starting with empty state machine.",
+                snapshot_path
+            );
         }
 
-        Self { state, inbox, msg_sender, peers, state_machine, pending_requests: BTreeMap::new() }
+        Self {
+            state,
+            inbox,
+            msg_sender,
+            peers,
+            state_machine,
+            pending_requests: BTreeMap::new(),
+        }
     }
 
     fn random_election_timeout() -> Duration {
@@ -132,11 +148,9 @@ impl RaftActor {
         let hs = self.state.get_hs();
         let id = self.state.my_id;
 
-        spawn_blocking(move || {
-            RaftState::save_hs_to_disk(hs, id)
-        })
-        .await
-        .map_err(|e| NodeError::Internal(format!("Join error: {}", e)))??;
+        spawn_blocking(move || RaftState::save_hs_to_disk(hs, id))
+            .await
+            .map_err(|e| NodeError::Internal(format!("Join error: {}", e)))??;
 
         Ok(())
     }
@@ -179,11 +193,7 @@ impl RaftActor {
     }
 
     /* Message Handlers */
-    async fn handle_message(
-        &mut self,
-        msg: ActorMsg,
-        election_timer: &mut Interval
-    ) {
+    async fn handle_message(&mut self, msg: ActorMsg, election_timer: &mut Interval) {
         match msg {
             ActorMsg::ClientRequest { cmd, reply_to } => {
                 self.handle_client_request(cmd, reply_to).await;
@@ -191,8 +201,13 @@ impl RaftActor {
             ActorMsg::RequestLog { reply_to } => {
                 let _ = reply_to.send(self.state.log.clone());
             }
-            ActorMsg::ApplyMembership { node_id, node_addr, reply_to } => {
-                self.handle_apply_membership(node_id, node_addr, reply_to).await;
+            ActorMsg::ApplyMembership {
+                node_id,
+                node_addr,
+                reply_to,
+            } => {
+                self.handle_apply_membership(node_id, node_addr, reply_to)
+                    .await;
             }
             ActorMsg::RemoveMembership { node_id, reply_to } => {
                 self.handle_remove_membership(node_id, reply_to).await;
@@ -206,18 +221,55 @@ impl RaftActor {
                     warn!("Removed dead client for peer {}", peer_id);
                 }
             }
-            ActorMsg::RequestVote { term, candidate_id, last_log_index, last_log_term, reply_to } => {
-                self.handle_request_vote(term, candidate_id, last_log_index, last_log_term, reply_to, election_timer).await;
+            ActorMsg::RequestVote {
+                term,
+                candidate_id,
+                last_log_index,
+                last_log_term,
+                reply_to,
+            } => {
+                self.handle_request_vote(
+                    term,
+                    candidate_id,
+                    last_log_index,
+                    last_log_term,
+                    reply_to,
+                    election_timer,
+                )
+                .await;
             }
-            ActorMsg::AppendEntries { term, leader_id, prev_log_index, prev_log_term, entries, leader_commit, reply_to } => {
-                self.handle_append_entries(term, leader_id, prev_log_index, prev_log_term, entries, leader_commit, reply_to, election_timer).await;
+            ActorMsg::AppendEntries {
+                term,
+                leader_id,
+                prev_log_index,
+                prev_log_term,
+                entries,
+                leader_commit,
+                reply_to,
+            } => {
+                self.handle_append_entries(
+                    term,
+                    leader_id,
+                    prev_log_index,
+                    prev_log_term,
+                    entries,
+                    leader_commit,
+                    reply_to,
+                    election_timer,
+                )
+                .await;
             }
-            ActorMsg::AppendEntriesResult { peer_id, term, success, last_log_index } => {
+            ActorMsg::AppendEntriesResult {
+                peer_id,
+                term,
+                success,
+                last_log_index,
+            } => {
                 if term > self.state.current_term {
                     self.state.become_follower(term);
                     return;
                 }
-                
+
                 if success {
                     self.state.update_match_index(peer_id, last_log_index);
                     self.state.update_next_index(peer_id, last_log_index + 1);
@@ -227,12 +279,34 @@ impl RaftActor {
                     }
                 } else {
                     let current_next = *self.state.next_index.get(&peer_id).unwrap_or(&1);
-                    let new_next = if current_next > 1 { current_next - 1 } else { 1 };
+                    let new_next = if current_next > 1 {
+                        current_next - 1
+                    } else {
+                        1
+                    };
                     self.state.update_next_index(peer_id, new_next);
                 }
             }
-            ActorMsg::InstallSnapshot { term, leader_id, last_included_index, last_included_term, data, done, reply_to } => {
-                self.handle_install_snapshot(term, leader_id, last_included_index, last_included_term, data, done, reply_to, election_timer).await;
+            ActorMsg::InstallSnapshot {
+                term,
+                leader_id,
+                last_included_index,
+                last_included_term,
+                data,
+                done,
+                reply_to,
+            } => {
+                self.handle_install_snapshot(
+                    term,
+                    leader_id,
+                    last_included_index,
+                    last_included_term,
+                    data,
+                    done,
+                    reply_to,
+                    election_timer,
+                )
+                .await;
             }
             ActorMsg::InstallSnapshotReply { .. } => {
                 // Currently handled via direct async call in send_heartbeats logic or could be expanded.
@@ -245,7 +319,7 @@ impl RaftActor {
 
     async fn handle_trigger_snapshot(&mut self) {
         let last_applied = self.state.last_applied;
-        
+
         // Cannot snapshot if applied index hasn't moved past existing snapshot
         if last_applied <= self.state.last_included_index {
             return;
@@ -255,14 +329,14 @@ impl RaftActor {
 
         // 1. Capture State Machine
         let snapshot_data = self.state_machine.data.clone();
-        
+
         // 2. Get last included term
         let last_term = self.state.get_log_term(last_applied);
 
         let snapshot = Snapshot {
             last_included_index: last_applied,
             last_included_term: last_term,
-            data: snapshot_data
+            data: snapshot_data,
         };
 
         // 3. Save to disk
@@ -274,36 +348,43 @@ impl RaftActor {
             std::fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
             std::fs::rename(&tmp_path, &path).map_err(|e| e.to_string())?;
             Ok::<(), String>(())
-        }).await;
+        })
+        .await;
 
         if let Ok(Ok(())) = save_result {
             info!("Snapshot saved successfully.");
-            
+
             // 4. Truncate Log in Memory
             // We need to keep the entry at last_applied as the new dummy entry (index 0)
             // Calculate how many to remove from front.
             // Current log: [last_included_index, ..., last_applied, ...]
             // New log: [last_applied, ...]
-            
+
             let remove_count = (last_applied - self.state.last_included_index) as usize;
-            
+
             // Safety check
             if remove_count < self.state.log.len() {
                 self.state.log.drain(0..remove_count);
                 // The new first element is now at `last_applied`
-                self.state.log[0].term = last_term; 
+                self.state.log[0].term = last_term;
                 self.state.log[0].index = last_applied;
                 self.state.log[0].command = Command::Ping; // Dummy command
-                
+
                 self.state.last_included_index = last_applied;
                 self.state.last_included_term = last_term;
-                
-                let _ = self.persist_state().await;
-                info!("Log truncated. New start index: {}", self.state.last_included_index);
-            } else {
-                error!("Log truncation error: remove_count {} >= log.len {}", remove_count, self.state.log.len());
-            }
 
+                let _ = self.persist_state().await;
+                info!(
+                    "Log truncated. New start index: {}",
+                    self.state.last_included_index
+                );
+            } else {
+                error!(
+                    "Log truncation error: remove_count {} >= log.len {}",
+                    remove_count,
+                    self.state.log.len()
+                );
+            }
         } else {
             error!("Failed to save snapshot to disk.");
         }
@@ -321,45 +402,54 @@ impl RaftActor {
         election_timer: &mut Interval,
     ) {
         if term < self.state.current_term {
-            let _ = reply_to.send(InstallSnapshotReply { term: self.state.current_term, success: false });
+            let _ = reply_to.send(InstallSnapshotReply {
+                term: self.state.current_term,
+                success: false,
+            });
             return;
         }
 
         if term > self.state.current_term || self.state.role != Role::Leader {
             self.state.become_follower(term);
         }
-        
+
         self.state.current_leader = Some(leader_id);
         election_timer.reset();
 
         // Decode Snapshot
         if let Ok(snapshot) = serde_json::from_slice::<Snapshot>(&data) {
-             info!("Installing snapshot up to index {}", last_included_index);
-             
-             // Update State Machine
-             self.state_machine.data = snapshot.data;
+            info!("Installing snapshot up to index {}", last_included_index);
 
-             // Update Log (Truncate)
-             // Discard entire log and reset from snapshot
-             
-             self.state.last_included_index = last_included_index;
-             self.state.last_included_term = last_included_term;
-             self.state.commit_index = last_included_index;
-             self.state.last_applied = last_included_index;
+            // Update State Machine
+            self.state_machine.data = snapshot.data;
 
-             // Create a new dummy entry at the snapshot index
-             let dummy_entry = LogEntry {
-                 term: last_included_term,
-                 index: last_included_index,
-                 command: Command::Ping // Placeholder
-             };
-             self.state.log = vec![dummy_entry];
+            // Update Log (Truncate)
+            // Discard entire log and reset from snapshot
 
-             let _ = self.persist_state().await;
-             let _ = reply_to.send(InstallSnapshotReply { term: self.state.current_term, success: true });
+            self.state.last_included_index = last_included_index;
+            self.state.last_included_term = last_included_term;
+            self.state.commit_index = last_included_index;
+            self.state.last_applied = last_included_index;
+
+            // Create a new dummy entry at the snapshot index
+            let dummy_entry = LogEntry {
+                term: last_included_term,
+                index: last_included_index,
+                command: Command::Ping, // Placeholder
+            };
+            self.state.log = vec![dummy_entry];
+
+            let _ = self.persist_state().await;
+            let _ = reply_to.send(InstallSnapshotReply {
+                term: self.state.current_term,
+                success: true,
+            });
         } else {
             warn!("Failed to deserialize snapshot data");
-            let _ = reply_to.send(InstallSnapshotReply { term: self.state.current_term, success: false });
+            let _ = reply_to.send(InstallSnapshotReply {
+                term: self.state.current_term,
+                success: false,
+            });
         }
     }
     async fn handle_request_vote(
@@ -372,30 +462,46 @@ impl RaftActor {
         election_timer: &mut Interval,
     ) {
         if term > self.state.current_term {
-            info!("Received RequestVote with higher term ({}), updating term.", term);
+            info!(
+                "Received RequestVote with higher term ({}), updating term.",
+                term
+            );
             self.state.become_follower(term);
         }
 
         let mut vote_granted = false;
 
         if term >= self.state.current_term {
-            let can_vote = self.state.voted_for.is_none() || self.state.voted_for == Some(candidate_id);
+            let can_vote =
+                self.state.voted_for.is_none() || self.state.voted_for == Some(candidate_id);
             let is_log_ok = self.state.is_log_up_to_date(last_log_index, last_log_term);
 
             if can_vote && is_log_ok {
                 vote_granted = true;
                 self.state.voted_for = Some(candidate_id);
                 election_timer.reset();
-                info!("Vote GRANTED for candidate {} at term {}", candidate_id, term);
+                info!(
+                    "Vote GRANTED for candidate {} at term {}",
+                    candidate_id, term
+                );
             } else {
-                debug!("Vote DENIED for candidate {}. Reason: voted_for={:?}, log_ok={}", candidate_id, self.state.voted_for, is_log_ok);
+                debug!(
+                    "Vote DENIED for candidate {}. Reason: voted_for={:?}, log_ok={}",
+                    candidate_id, self.state.voted_for, is_log_ok
+                );
             }
         } else {
-            debug!("Vote DENIED for candidate {}. Reason: Term too old ({} < {})", candidate_id, term, self.state.current_term);
+            debug!(
+                "Vote DENIED for candidate {}. Reason: Term too old ({} < {})",
+                candidate_id, term, self.state.current_term
+            );
         }
 
         let _ = self.persist_state().await;
-        let _ = reply_to.send(RequestVoteReply { term: self.state.current_term, vote_granted });
+        let _ = reply_to.send(RequestVoteReply {
+            term: self.state.current_term,
+            vote_granted,
+        });
     }
 
     async fn handle_append_entries(
@@ -407,23 +513,34 @@ impl RaftActor {
         entries: Vec<LogEntry>,
         leader_commit: u64,
         reply_to: oneshot::Sender<AppendEntriesReply>,
-        election_timer: &mut Interval
+        election_timer: &mut Interval,
     ) {
         if term < self.state.current_term {
-            debug!("Rejecting AppendEntries from {} (Term {} < {})", leader_id, term, self.state.current_term);
-            let _ = reply_to.send(AppendEntriesReply { term: self.state.current_term, success: false });
+            debug!(
+                "Rejecting AppendEntries from {} (Term {} < {})",
+                leader_id, term, self.state.current_term
+            );
+            let _ = reply_to.send(AppendEntriesReply {
+                term: self.state.current_term,
+                success: false,
+            });
             return;
         }
 
         if term > self.state.current_term || self.state.role != Role::Follower {
-            info!("Recognized valid Leader {} at term {}. Becoming Follower.", leader_id, term);
+            info!(
+                "Recognized valid Leader {} at term {}. Becoming Follower.",
+                leader_id, term
+            );
             self.state.become_follower(term);
         }
 
         self.state.current_leader = Some(leader_id);
         election_timer.reset();
 
-        let success = self.state.append_entries(prev_log_index, prev_log_term, entries);
+        let success = self
+            .state
+            .append_entries(prev_log_index, prev_log_term, entries);
         let _ = self.persist_state().await;
 
         if success {
@@ -434,14 +551,17 @@ impl RaftActor {
                 debug!("Commit index updated to {}", self.state.commit_index);
             }
         }
-        let _ = reply_to.send(AppendEntriesReply { term: self.state.current_term, success });
+        let _ = reply_to.send(AppendEntriesReply {
+            term: self.state.current_term,
+            success,
+        });
     }
 
     async fn apply_committed_entries(&mut self) {
         while self.state.last_applied < self.state.commit_index {
             self.state.last_applied += 1;
             let idx = self.state.last_applied;
-            
+
             // Adjust index for log access
             let log_len = self.state.log.len();
             // Virtual index -> Physical index
@@ -454,7 +574,10 @@ impl RaftActor {
             if physical_idx < log_len {
                 let entry = &self.state.log[physical_idx];
                 let result = self.state_machine.apply(&entry.command);
-                info!("Applied log index {}: {:?} -> {}", idx, entry.command, result);
+                info!(
+                    "Applied log index {}: {:?} -> {}",
+                    idx, entry.command, result
+                );
 
                 if let Some(sender) = self.pending_requests.remove(&idx) {
                     let _ = sender.send(Ok(result));
@@ -472,8 +595,8 @@ impl RaftActor {
 
     /* Internal Logic */
     async fn start_election(&mut self) {
-        self.state.become_candidate(); 
-        let _ = self.persist_state().await; 
+        self.state.become_candidate();
+        let _ = self.persist_state().await;
 
         let term = self.state.current_term;
         let my_id = self.state.my_id;
@@ -481,18 +604,23 @@ impl RaftActor {
         let last_log_term = self.state.last_log_term();
         info!("Election started for Term {}", term);
 
-        let (tx, mut rx): (mpsc::Sender<(u64, RequestVoteReply)>, mpsc::Receiver<(u64, RequestVoteReply)>) = mpsc::channel(self.peers.len().max(1)); 
+        let (tx, mut rx): (
+            mpsc::Sender<(u64, RequestVoteReply)>,
+            mpsc::Receiver<(u64, RequestVoteReply)>,
+        ) = mpsc::channel(self.peers.len().max(1));
 
         for (peer_id, client) in &self.peers {
             let client = client.clone();
             let tx_inner = tx.clone();
             let peer_id = *peer_id;
-            
+
             tokio::spawn(async move {
                 let mut context = tarpc::context::current();
                 context.deadline = std::time::Instant::now() + Duration::from_millis(1000);
-                let reply = client.request_vote(context, term, my_id, last_log_index, last_log_term).await;
-                
+                let reply = client
+                    .request_vote(context, term, my_id, last_log_index, last_log_term)
+                    .await;
+
                 if let Ok(response) = reply {
                     let _ = tx_inner.send((peer_id, response)).await;
                 } else {
@@ -500,26 +628,32 @@ impl RaftActor {
                 }
             });
         }
-        drop(tx); 
+        drop(tx);
 
         let mut votes_received = 1;
         let majority = (self.state.peers.len() + 1) / 2 + 1;
 
         while let Some((peer_id, reply)) = rx.recv().await {
             if reply.term > term {
-                warn!("Peer {} has higher term ({}). Stepping down.", peer_id, reply.term);
+                warn!(
+                    "Peer {} has higher term ({}). Stepping down.",
+                    peer_id, reply.term
+                );
                 self.state.become_follower(reply.term);
                 let _ = self.persist_state().await;
                 return;
             }
 
-            if reply.vote_granted { 
+            if reply.vote_granted {
                 votes_received += 1;
                 info!("Vote received from {}. Total: {}", peer_id, votes_received);
             };
 
             if votes_received >= majority {
-                info!("Won election with {} votes! Becoming LEADER for Term {}", votes_received, term);
+                info!(
+                    "Won election with {} votes! Becoming LEADER for Term {}",
+                    votes_received, term
+                );
                 self.state.become_leader();
                 self.send_heartbeats().await;
                 return;
@@ -541,7 +675,7 @@ impl RaftActor {
             let my_id = self.state.my_id;
             let leader_commit = self.state.commit_index;
             let next_index = *self.state.next_index.get(&peer_id).unwrap_or(&1);
-            
+
             // Check if we need to send a snapshot
             if next_index <= self.state.last_included_index {
                 // Send Snapshot
@@ -554,17 +688,30 @@ impl RaftActor {
                     let client = match existing_client {
                         Some(c) => c,
                         None => {
-                             if let Ok(addr) = peer_addr_str.parse::<SocketAddr>() {
-                                match tokio::time::timeout(Duration::from_millis(HEARTBEAT_INTERVAL), tarpc::serde_transport::tcp::connect(addr, Json::default)).await {
-                                    Ok(Ok(transport)) => {
-                                        let new_client = RaftServiceClient::new(client::Config::default(), transport).spawn();
-                                        let _ = sender.send(ActorMsg::UpdatePeerClient { node_id: peer_id, client: new_client.clone() }).await;
-                                        new_client
-                                    }
-                                    _ => return,
+                            match tokio::time::timeout(
+                                Duration::from_millis(HEARTBEAT_INTERVAL),
+                                tarpc::serde_transport::tcp::connect(
+                                    peer_addr_str.as_str(),
+                                    Json::default,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(transport)) => {
+                                    let new_client = RaftServiceClient::new(
+                                        client::Config::default(),
+                                        transport,
+                                    )
+                                    .spawn();
+                                    let _ = sender
+                                        .send(ActorMsg::UpdatePeerClient {
+                                            node_id: peer_id,
+                                            client: new_client.clone(),
+                                        })
+                                        .await;
+                                    new_client
                                 }
-                            } else {
-                                return;
+                                _ => return,
                             }
                         }
                     };
@@ -581,30 +728,42 @@ impl RaftActor {
                     let mut context = tarpc::context::current();
                     context.deadline = std::time::Instant::now() + Duration::from_millis(2000); // Longer timeout for snapshot
 
-                    match client.install_snapshot(context, term, my_id, last_included_index, last_included_term, data, true).await {
+                    match client
+                        .install_snapshot(
+                            context,
+                            term,
+                            my_id,
+                            last_included_index,
+                            last_included_term,
+                            data,
+                            true,
+                        )
+                        .await
+                    {
                         Ok(reply) => {
-                             // Treat success like AppendEntries success: update indices
-                             // We re-use AppendEntriesResult for simplicity to update state
-                             let _ = sender.send(ActorMsg::AppendEntriesResult {
-                                peer_id,
-                                term: reply.term,
-                                success: reply.success,
-                                last_log_index: last_included_index, 
-                            }).await;
+                            // Treat success like AppendEntries success: update indices
+                            // We re-use AppendEntriesResult for simplicity to update state
+                            let _ = sender
+                                .send(ActorMsg::AppendEntriesResult {
+                                    peer_id,
+                                    term: reply.term,
+                                    success: reply.success,
+                                    last_log_index: last_included_index,
+                                })
+                                .await;
                         }
                         Err(e) => {
-                             warn!("InstallSnapshot RPC failed for peer {}: {}", peer_id, e);
-                             let _ = sender.send(ActorMsg::PeerDisconnected { peer_id }).await;
+                            warn!("InstallSnapshot RPC failed for peer {}: {}", peer_id, e);
+                            let _ = sender.send(ActorMsg::PeerDisconnected { peer_id }).await;
                         }
                     }
                 });
-
             } else {
                 // Send AppendEntries (Existing Logic)
                 let prev_log_index = next_index - 1;
                 // Use virtual indexing helper
                 let prev_log_term = self.state.get_log_term(prev_log_index);
-                
+
                 // Get entries: adjust for virtual indexing
                 // let entries = if next_index <= self.state.last_log_index() {
                 //     // Calculate start index in the physical log vector
@@ -614,10 +773,13 @@ impl RaftActor {
                 //     } else {
                 //         vec![]
                 //     }
-                let entries: Vec<LogEntry> = 
-                if next_index <= self.state.last_log_index() {
+                let entries: Vec<LogEntry> = if next_index <= self.state.last_log_index() {
                     let start_physical_idx = (next_index - self.state.last_included_index) as usize;
-                    self.state.log.get(start_physical_idx..).map(|slice| slice.to_vec()).unwrap_or_default()
+                    self.state
+                        .log
+                        .get(start_physical_idx..)
+                        .map(|slice| slice.to_vec())
+                        .unwrap_or_default()
                 } else {
                     Vec::new()
                 };
@@ -630,39 +792,71 @@ impl RaftActor {
                         Some(c) => c,
                         None => {
                             info!("[Heartbeat] Peer {} disconnected, attempting to reconnect to {}...", peer_id, peer_addr_str);
-                            if let Ok(addr) = peer_addr_str.parse::<SocketAddr>() {
-                                match tokio::time::timeout(Duration::from_millis(HEARTBEAT_INTERVAL), tarpc::serde_transport::tcp::connect(addr, Json::default)).await {
-                                    Ok(Ok(transport)) => {
-                                        let new_client = RaftServiceClient::new(client::Config::default(), transport).spawn();
-                                        info!("[Heartbeat] Successfully reconnected to peer {}", peer_id);
-                                        let _ = sender.send(ActorMsg::UpdatePeerClient { node_id: peer_id, client: new_client.clone() }).await;
-                                        new_client
-                                    }
-                                    _ => {
-                                        debug!("[Heartbeat] Failed to reconnect to peer {}", peer_id);
-                                        return;
-                                    }
+                            match tokio::time::timeout(
+                                Duration::from_millis(HEARTBEAT_INTERVAL),
+                                tarpc::serde_transport::tcp::connect(
+                                    peer_addr_str.as_str(),
+                                    Json::default,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(transport)) => {
+                                    let new_client = RaftServiceClient::new(
+                                        client::Config::default(),
+                                        transport,
+                                    )
+                                    .spawn();
+                                    info!(
+                                        "[Heartbeat] Successfully reconnected to peer {}",
+                                        peer_id
+                                    );
+                                    let _ = sender
+                                        .send(ActorMsg::UpdatePeerClient {
+                                            node_id: peer_id,
+                                            client: new_client.clone(),
+                                        })
+                                        .await;
+                                    new_client
                                 }
-                            } else {
-                                return;
+                                _ => {
+                                    debug!("[Heartbeat] Failed to reconnect to peer {}", peer_id);
+                                    return;
+                                }
                             }
                         }
                     };
-                    
+
                     let mut context = tarpc::context::current();
                     context.deadline = std::time::Instant::now() + Duration::from_millis(1000);
 
-                    match client.append_entries(context, term, my_id, prev_log_index, prev_log_term, entries, leader_commit).await {
+                    match client
+                        .append_entries(
+                            context,
+                            term,
+                            my_id,
+                            prev_log_index,
+                            prev_log_term,
+                            entries,
+                            leader_commit,
+                        )
+                        .await
+                    {
                         Ok(resp) => {
-                             let _ = sender.send(ActorMsg::AppendEntriesResult {
-                                peer_id,
-                                term: resp.term,
-                                success: resp.success,
-                                last_log_index: last_idx_sent,
-                            }).await;
+                            let _ = sender
+                                .send(ActorMsg::AppendEntriesResult {
+                                    peer_id,
+                                    term: resp.term,
+                                    success: resp.success,
+                                    last_log_index: last_idx_sent,
+                                })
+                                .await;
                         }
                         Err(_) => {
-                            warn!("[Heartbeat] RPC failed for peer {}. Marking disconnected.", peer_id);
+                            warn!(
+                                "[Heartbeat] RPC failed for peer {}. Marking disconnected.",
+                                peer_id
+                            );
                             let _ = sender.send(ActorMsg::PeerDisconnected { peer_id }).await;
                         }
                     }
@@ -671,7 +865,11 @@ impl RaftActor {
         }
     }
 
-    async fn handle_client_request(&mut self, cmd: Command, reply_to: oneshot::Sender<Result<String, NodeError>>) {
+    async fn handle_client_request(
+        &mut self,
+        cmd: Command,
+        reply_to: oneshot::Sender<Result<String, NodeError>>,
+    ) {
         if self.state.role != Role::Leader {
             let leader_id = self.state.current_leader;
             let leader_addr = leader_id.and_then(|id| self.state.peers.get(&id).cloned());
@@ -681,7 +879,11 @@ impl RaftActor {
 
         let new_index = self.state.last_log_index() + 1;
         let term = self.state.current_term;
-        let entry = LogEntry { term, index: new_index, command: cmd };
+        let entry = LogEntry {
+            term,
+            index: new_index,
+            command: cmd,
+        };
         self.state.log.push(entry);
         self.pending_requests.insert(new_index, reply_to);
 
@@ -721,31 +923,36 @@ impl RaftActor {
             let _ = reply_to.send(Ok(response));
             return;
         }
-    
+
         info!("Adding new node {} at {} to cluster", node_id, node_addr);
         self.state.peers.insert(node_id, node_addr.clone());
-        self.state.next_index.insert(node_id, self.state.last_log_index() + 1);
+        self.state
+            .next_index
+            .insert(node_id, self.state.last_log_index() + 1);
         self.state.match_index.insert(node_id, 0);
-    
+
         let new_index = self.state.last_log_index() + 1;
         let entry = LogEntry {
             term: self.state.current_term,
             index: new_index,
-            command: Command::AddNode { id: node_id, address: node_addr.clone() },
+            command: Command::AddNode {
+                id: node_id,
+                address: node_addr.clone(),
+            },
         };
         self.state.log.push(entry);
-    
+
         let _ = self.persist_state().await;
 
-        let node_addr_parsed: SocketAddr = match node_addr.parse() {
-            Ok(a) => a,
-            Err(_) => {
-                let _ = reply_to.send(Err(NodeError::Internal("Invalid Address".into())));
-                return;
-            }
-        };
-        
-        match tarpc::serde_transport::tcp::connect(node_addr_parsed, Json::default).await {
+        // let node_addr_parsed: SocketAddr = match node_addr.parse() {
+        //     Ok(a) => a,
+        //     Err(_) => {
+        //         let _ = reply_to.send(Err(NodeError::Internal("Invalid Address".into())));
+        //         return;
+        //     }
+        // };
+
+        match tarpc::serde_transport::tcp::connect(node_addr.as_str(), Json::default).await {
             Ok(transport) => {
                 let client = RaftServiceClient::new(client::Config::default(), transport).spawn();
                 self.peers.insert(node_id, client);
@@ -754,28 +961,34 @@ impl RaftActor {
             Err(e) => {
                 warn!("Failed to connect to new peer {}: {}", node_id, e);
                 let msg_sender = self.msg_sender.clone();
+                let retry_addr = node_addr.clone();
                 tokio::spawn(async move {
                     loop {
                         tokio::time::sleep(Duration::from_secs(1)).await;
-                        if let Ok(transport) = tarpc::serde_transport::tcp::connect(node_addr_parsed, Json::default).await {
-                            let client = RaftServiceClient::new(client::Config::default(), transport).spawn();
-                            let _ = msg_sender.send(ActorMsg::UpdatePeerClient { node_id, client }).await;
+                        if let Ok(transport) =
+                            tarpc::serde_transport::tcp::connect(retry_addr.as_str(), Json::default)
+                                .await
+                        {
+                            let client =
+                                RaftServiceClient::new(client::Config::default(), transport)
+                                    .spawn();
+                            let _ = msg_sender
+                                .send(ActorMsg::UpdatePeerClient { node_id, client })
+                                .await;
                             break;
                         }
                     }
                 });
             }
         }
-    
+
         self.send_heartbeats().await;
-        
+
         // Re-create the complete list to include the new node and the leader.
         let mut final_peers = self.state.peers.clone();
         final_peers.insert(self.state.my_id, self.state.my_addr.clone());
-        
-        let response = ApplyMembershipResponse {
-            peers: final_peers,
-        };
+
+        let response = ApplyMembershipResponse { peers: final_peers };
         let _ = reply_to.send(Ok(response));
     }
 
@@ -824,7 +1037,9 @@ impl RaftActor {
         let rpc_call = |client: RaftServiceClient| {
             let my_addr_str = my_addr_str.clone();
             async move {
-                client.apply_membership(context::current(), my_id, my_addr_str).await
+                client
+                    .apply_membership(context::current(), my_id, my_addr_str)
+                    .await
             }
         };
 

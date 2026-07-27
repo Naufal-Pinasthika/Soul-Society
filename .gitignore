@@ -1,0 +1,11 @@
+.git/
+# .gitignore
+
+target/
+
+node_*.json
+snapshot_*.json
+*.tmp
+
+# README.md
+# k8s/

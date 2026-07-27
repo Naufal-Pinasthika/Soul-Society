@@ -1,5 +1,5 @@
-use crate::rpc::RaftServiceClient;
 use crate::error::NodeError;
+use crate::rpc::RaftServiceClient;
 // use std::net::SocketAddr;
 use tarpc::{client, tokio_serde::formats::Json};
 

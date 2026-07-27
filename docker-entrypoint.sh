@@ -13,7 +13,7 @@ PORT="${RAFT_PORT:-8000}"
 
 # The PEERS environment variable should be passed in via ConfigMap
 # Example: 1=raft-0.raft-svc.raft.svc.cluster.local:8000,2=...
-if [ -z "$PEERS" ]; then
+if [ -z "${PEERS:-}" ]; then
     echo "PEERS environment variable not set! Please mount it via ConfigMap."
     exit 1
 fi
