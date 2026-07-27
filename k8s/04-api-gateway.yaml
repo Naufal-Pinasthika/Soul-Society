@@ -18,6 +18,8 @@ spec:
         app: api-gateway
 
     spec:
+      serviceAccountName: hogyoku-runtime
+      automountServiceAccountToken: false
       containers:
         - name: api-gateway
 

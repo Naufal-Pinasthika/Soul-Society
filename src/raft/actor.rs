@@ -592,12 +592,10 @@ impl RaftActor {
             let physical_idx = (idx - self.state.last_included_index) as usize;
 
             if physical_idx < log_len {
-                let entry = &self.state.log[physical_idx];
-                let result = self.state_machine.apply(&entry.command);
-                info!(
-                    "Applied log index {}: {:?} -> {}",
-                    idx, entry.command, result
-                );
+                let command = self.state.log[physical_idx].command.clone();
+                let result = self.state_machine.apply(&command);
+                self.apply_membership_command(&command).await;
+                info!("Applied log index {}: {:?} -> {}", idx, command, result);
 
                 if let Some(sender) = self.pending_requests.remove(&idx) {
                     let _ = sender.send(Ok(result));
@@ -610,6 +608,33 @@ impl RaftActor {
         // Trigger snapshot if log is too big
         if self.state.log.len() as u64 > RAFT_LOG_SIZE_LIMIT {
             let _ = self.msg_sender.send(ActorMsg::TriggerSnapshot).await;
+        }
+    }
+
+    async fn apply_membership_command(&mut self, command: &Command) {
+        match command {
+            Command::AddNode { id, address } => {
+                if *id != self.state.my_id {
+                    let was_new = self.state.peers.insert(*id, address.clone()).is_none();
+                    if was_new {
+                        self.state
+                            .next_index
+                            .insert(*id, self.state.last_log_index() + 1);
+                        self.state.match_index.insert(*id, 0);
+                        info!("Membership updated: added node {} at {}", id, address);
+                    }
+                }
+                let _ = self.persist_state().await;
+            }
+            Command::RemoveNode { id } => {
+                self.state.peers.remove(id);
+                self.state.next_index.remove(id);
+                self.state.match_index.remove(id);
+                self.peers.remove(id);
+                info!("Membership updated: removed node {}", id);
+                let _ = self.persist_state().await;
+            }
+            _ => {}
         }
     }
 
@@ -1119,6 +1144,8 @@ impl RaftActor {
             Ok(join_response) => {
                 info!("Successfully joined the cluster. Updating peer list.");
                 self.state.peers = join_response.peers;
+                self.state.peers.remove(&self.state.my_id);
+                let _ = self.persist_state().await;
                 info!("Updated peer list from leader: {:?}", self.state.peers);
                 Ok(())
             }

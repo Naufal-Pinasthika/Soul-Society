@@ -32,6 +32,8 @@ struct Args {
     #[arg(long, default_value = "")]
     peers: String,
     #[arg(long)]
+    advertise_addr: Option<String>,
+    #[arg(long)]
     contact_node_address: Option<String>,
 }
 
@@ -270,9 +272,15 @@ async fn main() -> anyhow::Result<()> {
 
     // fix code
     let mut peers_map = parse_peers(&args.peers);
-    let my_addr = peers_map
-        .remove(&args.id)
-        .ok_or_else(|| anyhow::anyhow!("PEERS does not contain address for node {}", args.id))?;
+    let my_addr = match peers_map.remove(&args.id) {
+        Some(addr) => addr,
+        None => args.advertise_addr.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "PEERS does not contain address for node {} and --advertise-addr was not set",
+                args.id
+            )
+        })?,
+    };
 
     tracing::info!("Node {} advertised address: {}", args.id, my_addr);
     tracing::info!("Peers Config: {:?}", peers_map);

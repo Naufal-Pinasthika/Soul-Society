@@ -22,6 +22,8 @@ spec:
         app: raft
 
     spec:
+      serviceAccountName: hogyoku-runtime
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 10
 
       containers:
@@ -49,6 +51,18 @@ spec:
                 configMapKeyRef:
                   name: hogyoku-config
                   key: PEERS
+
+            - name: INITIAL_CLUSTER_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: hogyoku-config
+                  key: INITIAL_CLUSTER_SIZE
+
+            - name: CONTACT_NODE_ADDRESS
+              valueFrom:
+                configMapKeyRef:
+                  name: hogyoku-config
+                  key: CONTACT_NODE_ADDRESS
 
             - name: RUST_LOG
               value: info

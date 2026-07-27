@@ -10,4 +10,8 @@ data:
 
   PEERS: "1=raft-0.raft-svc:8000,2=raft-1.raft-svc:8000,3=raft-2.raft-svc:8000"
 
+  INITIAL_CLUSTER_SIZE: "3"
+
+  CONTACT_NODE_ADDRESS: "raft-client:8000"
+
   RAFT_ADDR: "raft-client:8000"

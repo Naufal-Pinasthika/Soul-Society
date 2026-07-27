@@ -19,6 +19,8 @@ pub struct HardState {
     log: Vec<LogEntry>,
     last_included_index: u64,
     last_included_term: u64,
+    #[serde(default)]
+    peers: HashMap<u64, String>,
 }
 
 pub struct RaftState {
@@ -288,6 +290,9 @@ impl RaftState {
             false => hs.log,
         };
 
+        let mut restored_peers = if hs.peers.is_empty() { peers } else { hs.peers };
+        restored_peers.remove(&id);
+
         Self {
             current_term: hs.current_term,
             voted_for: hs.voted_for,
@@ -298,7 +303,7 @@ impl RaftState {
             role: Role::Follower,
             next_index: HashMap::new(),
             match_index: HashMap::new(),
-            peers,
+            peers: restored_peers,
             my_id: id,
             my_addr,
             last_included_index: hs.last_included_index,
@@ -313,6 +318,7 @@ impl RaftState {
             log: self.log.clone(),
             last_included_index: self.last_included_index,
             last_included_term: self.last_included_term,
+            peers: self.peers.clone(),
         }
     }
 }
