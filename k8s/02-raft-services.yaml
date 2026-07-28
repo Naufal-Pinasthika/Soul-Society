@@ -6,7 +6,9 @@ metadata:
   namespace: raft
 
 spec:
-  clusterIP: None
+  clusterIP: None # <nama-pod>.<nama-service> -> raft-0.raft-svc
+
+  # raft-djanda4923
 
   publishNotReadyAddresses: true
 
